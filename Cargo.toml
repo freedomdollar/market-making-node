@@ -1,0 +1,29 @@
+[package]
+name = "mmnode"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+members = ["mm-ui"]
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+ctrlc = { version = "3.5.3", features = ["termination"] }
+dirs = "7.0.0"
+# The features of the mm-ui demo, the combination its screens were checked with, plus "links": without it the
+# window cannot open a web page or a file, and the explorer link in Settings does nothing.
+eframe = { version = "0.38", default-features = false, features = ["glow", "x11", "wayland", "links", "clipboard"] }
+env_logger = "0.11.12"
+getrandom = "0.4.3"
+hmac = "0.13.0"
+jiff = "1"
+log = "0.4.35"
+mm-ui = { path = "mm-ui" }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+rust_decimal = "1.43.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+toml = "1.2.3"
+ureq = { version = "3.5.2", features = ["json"] }

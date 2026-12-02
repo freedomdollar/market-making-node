@@ -1,0 +1,4 @@
+/target
+# Zano release binaries (about 900 MB), not part of the source
+/zano-bin
+/dist

@@ -1,0 +1,31 @@
+# Builds and tests the app on Linux, Windows and macOS, and keeps a complete release archive for each as a
+# download on the run's page: the app, Zano's simplewallet (see package.sh) and the README.
+# shortcut: archives hang off the workflow run, as zips of the archive. Attach them to a GitHub release when
+# releases start being tagged.
+name: build
+on:
+  push:
+  pull_request:
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Ubuntu 22.04 because Zano builds its Linux simplewallet there: the archive then runs on 22.04 and later.
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      # What the window needs to build on Linux.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev
+      - run: cargo test --workspace
+      - run: ./package.sh
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mmnode-${{ runner.os }}
+          path: dist/mmnode-*
+          compression-level: 0 # packed already
+          if-no-files-found: error

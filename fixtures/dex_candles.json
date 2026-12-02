@@ -1,0 +1,29 @@
+{
+  "success": true,
+  "data": [
+    {
+      "pair_id": 643,
+      "timestamp": 1796152555053,
+      "shadow_top": 0.271,
+      "shadow_bottom": 0.271,
+      "body_first": 0.271,
+      "body_second": 0.271
+    },
+    {
+      "pair_id": 643,
+      "timestamp": 1796153455053,
+      "shadow_top": 0.271,
+      "shadow_bottom": 0.271,
+      "body_first": 0.271,
+      "body_second": 0.271
+    },
+    {
+      "pair_id": 643,
+      "timestamp": 1796154355053,
+      "shadow_top": 0.271,
+      "shadow_bottom": 0.271,
+      "body_first": 0.271,
+      "body_second": 0.271
+    }
+  ]
+}

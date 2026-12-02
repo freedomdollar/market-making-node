@@ -1,0 +1,105 @@
+{
+  "success": true,
+  "data": [
+    {
+      "id": 3677515,
+      "type": "buy",
+      "timestamp": "1793881980198",
+      "side": "limit",
+      "price": "0.271",
+      "amount": "1",
+      "total": "0.271",
+      "pair_id": 643,
+      "status": "active",
+      "left": "1",
+      "hasNotification": true,
+      "min_per_apply_amount": null,
+      "max_per_apply_amount": null,
+      "createdAt": "2026-11-05T12:33:00.199Z",
+      "updatedAt": "2026-12-01T17:38:23.125Z",
+      "user": {
+        "alias": "someone",
+        "address": "ZxExampleAddress",
+        "isAdmin": false,
+        "createdAt": "2026-11-05T12:25:29.549Z",
+        "updatedAt": "2026-11-05T12:25:29.549Z"
+      },
+      "isInstant": false
+    },
+    {
+      "id": 3679867,
+      "type": "buy",
+      "timestamp": "1795970274455",
+      "side": "limit",
+      "price": "0.2679",
+      "amount": "250",
+      "total": "66.975",
+      "pair_id": 643,
+      "status": "active",
+      "left": "250",
+      "hasNotification": false,
+      "min_per_apply_amount": null,
+      "max_per_apply_amount": null,
+      "createdAt": "2026-11-29T16:37:54.456Z",
+      "updatedAt": "2026-11-29T16:37:54.456Z",
+      "user": {
+        "alias": "someone",
+        "address": "ZxExampleAddress",
+        "isAdmin": false,
+        "createdAt": "2026-11-21T03:31:09.891Z",
+        "updatedAt": "2026-11-21T03:31:09.891Z"
+      },
+      "isInstant": false
+    },
+    {
+      "id": 3679508,
+      "type": "sell",
+      "timestamp": "1795230463185",
+      "side": "limit",
+      "price": "0.2679",
+      "amount": "250",
+      "total": "66.975",
+      "pair_id": 643,
+      "status": "active",
+      "left": "250",
+      "hasNotification": true,
+      "min_per_apply_amount": "250",
+      "max_per_apply_amount": null,
+      "createdAt": "2026-11-21T03:07:43.186Z",
+      "updatedAt": "2026-11-29T16:37:54.465Z",
+      "user": {
+        "alias": "someone",
+        "address": "ZxExampleAddress",
+        "isAdmin": false,
+        "createdAt": "2025-05-08T00:29:05.097Z",
+        "updatedAt": "2025-05-08T00:29:05.097Z"
+      },
+      "isInstant": false
+    },
+    {
+      "id": 3679507,
+      "type": "buy",
+      "timestamp": "1795230418359",
+      "side": "limit",
+      "price": "0.2423",
+      "amount": "250",
+      "total": "60.575",
+      "pair_id": 643,
+      "status": "active",
+      "left": "250",
+      "hasNotification": false,
+      "min_per_apply_amount": "250",
+      "max_per_apply_amount": null,
+      "createdAt": "2026-11-21T03:06:58.360Z",
+      "updatedAt": "2026-11-21T03:06:58.360Z",
+      "user": {
+        "alias": "someone",
+        "address": "ZxExampleAddress",
+        "isAdmin": false,
+        "createdAt": "2025-05-08T00:29:05.097Z",
+        "updatedAt": "2025-05-08T00:29:05.097Z"
+      },
+      "isInstant": false
+    }
+  ]
+}
