@@ -314,12 +314,39 @@ pub fn plan(
     }))
 }
 
+/// What to give up of `owed` when a hedge order priced to trade at once, on `side` of ZANO, traded only
+/// `executed` of its `quantity`: the part it was for and did not trade. Fills that came in while it was out were
+/// not part of it, and stay owed for an attempt of their own. Never more than is owed, nor the other way.
+pub fn unfilled_part(owed: Decimal, side: Side, quantity: Decimal, executed: Decimal) -> Decimal {
+    let left = (quantity - executed).max(Decimal::ZERO);
+    // Selling ZANO hedges ZANO owed to be sold, which is positive.
+    match side {
+        Side::Sell if owed > Decimal::ZERO => left.min(owed),
+        Side::Buy if owed < Decimal::ZERO => -left.min(-owed),
+        _ => Decimal::ZERO,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn d(number: &str) -> Decimal {
         number.parse().unwrap()
+    }
+
+    #[test]
+    fn only_what_a_failed_order_was_for_is_given_up() {
+        // An order to sell 100 ZANO traded 60. Meanwhile a fill of 300 came in: 340 are owed, 40 are given up.
+        assert_eq!(unfilled_part(d("340"), Side::Sell, d("100"), d("60")), d("40"));
+        // The same the other way round: buying back.
+        assert_eq!(unfilled_part(d("-340"), Side::Buy, d("100"), d("60")), d("-40"));
+        // Never more than is owed: fills the other way have since brought it down to 25.
+        assert_eq!(unfilled_part(d("25"), Side::Sell, d("100"), d("60")), d("25"));
+        // Nothing when the order filled, or when what is owed now runs the other way.
+        assert_eq!(unfilled_part(d("340"), Side::Sell, d("100"), d("100")), d("0"));
+        assert_eq!(unfilled_part(d("-50"), Side::Sell, d("100"), d("60")), d("0"));
+        assert_eq!(unfilled_part(d("0"), Side::Buy, d("100"), d("60")), d("0"));
     }
 
     /// A fill of `zano` at second `time`, taken at a reference of 3 USDT per ZANO with hedging on.

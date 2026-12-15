@@ -83,6 +83,13 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT;",
     // With the fee a take's swap is told from that of another take a hair apart in price.
     "ALTER TABLE takes ADD COLUMN fee INTEGER; -- the network fee the proposal set, atomic units of ZANO",
+    // Values the engine keeps between runs. exposure_since: unhedged exposure is counted from this moment, Unix
+    // seconds, until a person accepts what has built up. A database that existed before starts counting now.
+    "CREATE TABLE meta (
+        key TEXT PRIMARY KEY,
+        value INTEGER NOT NULL
+    ) STRICT;
+    INSERT INTO meta (key, value) VALUES ('exposure_since', CAST(strftime('%s', 'now') AS INTEGER));",
 ];
 
 /// An order from the order log: what we know we placed, whatever a server says about it now.
@@ -250,6 +257,73 @@ pub fn fills_to_confirm(db: &Connection) -> Result<Vec<u64>> {
     )?;
     let ids = query.query_map([], |row| Ok(row.get::<_, i64>(0)? as u64))?;
     Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
+/// A swap the wallet was asked to accept that gave no clear answer: it may be on the chain or not.
+#[derive(Debug, PartialEq)]
+pub struct Unanswered {
+    pub transaction_id: u64,
+    /// Our side, of fUSD.
+    pub side: Side,
+    pub fusd: Decimal,
+    pub zano: Decimal,
+    pub started_at: i64,
+}
+
+/// The swaps whose outcome is unknown, oldest first: the wallet's answer was lost, or the app stopped while the
+/// wallet worked.
+pub fn unanswered_fills(db: &Connection) -> Result<Vec<Unanswered>> {
+    let mut query = db.prepare(
+        "SELECT * FROM fills WHERE swap_tx IS NULL AND failure IS NULL ORDER BY started_at, transaction_id",
+    )?;
+    let rows = query.query_map([], |row| {
+        Ok(Unanswered {
+            transaction_id: row.get::<_, i64>("transaction_id")? as u64,
+            side: side_column(row)?,
+            fusd: column(row, "fusd")?,
+            zano: column(row, "zano")?,
+            started_at: row.get("started_at")?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The fUSD of swaps on `order_id` that Zano Trade has not taken off the order yet: accepted and not confirmed
+/// there, or with an outcome still unknown. The site's `left` for the order still counts them.
+pub fn unconfirmed_on(db: &Connection, order_id: u64) -> Result<Decimal> {
+    let mut query = db.prepare(
+        "SELECT fusd FROM fills WHERE order_id = ?1 AND failure IS NULL AND confirmed_at IS NULL",
+    )?;
+    let amounts = query.query_map([order_id as i64], |row| column::<Decimal>(row, "fusd"))?;
+    Ok(amounts.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().sum())
+}
+
+/// How many swaps the wallet accepted, or may have, since `since` (Unix seconds).
+pub fn fills_since(db: &Connection, since: i64) -> Result<u64> {
+    let count: i64 = db.query_row(
+        "SELECT COUNT(*) FROM fills WHERE failure IS NULL AND started_at >= ?1",
+        [since],
+        |row| row.get(0),
+    )?;
+    Ok(count as u64)
+}
+
+/// The moment from which unhedged exposure is counted, Unix seconds.
+pub fn exposure_since(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT value FROM meta WHERE key = 'exposure_since'",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// Starts counting unhedged exposure afresh from `since`: a person has accepted what built up before it.
+pub fn set_exposure_since(db: &Connection, since: i64) -> Result<()> {
+    db.execute(
+        "UPDATE meta SET value = ?1 WHERE key = 'exposure_since'",
+        [since],
+    )?;
+    Ok(())
 }
 
 /// Every swap the wallet accepted, newest first.

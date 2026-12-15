@@ -149,9 +149,37 @@ pub fn settles(
     fusd_decimals: u32,
     max_fee: u64,
 ) -> bool {
+    moved(
+        transfer,
+        take.side,
+        take.fusd,
+        take.zano,
+        take.fee,
+        max_fee,
+        take.proposed_at,
+        fusd_asset,
+        fusd_decimals,
+    )
+}
+
+/// Whether `transfer`, a transaction of our wallet, is a swap on our `side` (of fUSD) for exactly `fusd` and
+/// `zano`: the fUSD to the unit, and the ZANO with a network fee on our side of `fee`, or of anything up to
+/// `max_fee` when that is not known. A transaction from more than a minute before `since` is not it.
+#[allow(clippy::too_many_arguments)] // the swap's own figures, each one compared
+pub fn moved(
+    transfer: &Transfer,
+    side: Side,
+    fusd: Decimal,
+    zano: Decimal,
+    fee: Option<u64>,
+    max_fee: u64,
+    since: i64,
+    fusd_asset: &str,
+    fusd_decimals: u32,
+) -> bool {
     let (Some(fusd), Some(zano)) = (
-        atomic(take.fusd, fusd_decimals),
-        atomic(take.zano, crate::wallet::ZANO_DECIMALS),
+        atomic(fusd, fusd_decimals),
+        atomic(zano, crate::wallet::ZANO_DECIMALS),
     ) else {
         return false;
     };
@@ -167,17 +195,17 @@ pub fn settles(
             })
             .sum()
     };
-    let (fusd, zano) = match take.side {
+    let (fusd, zano) = match side {
         Side::Buy => (i128::from(fusd), -i128::from(zano)),
         Side::Sell => (-i128::from(fusd), i128::from(zano)),
     };
     let fee_paid = zano - net(ZANO);
-    let fee_fits = match take.fee {
+    let fee_fits = match fee {
         Some(fee) => fee_paid == i128::from(fee),
         None => (0..=i128::from(max_fee)).contains(&fee_paid),
     };
     // A minute of leeway: the wallet stamps a transaction with the time it first saw it.
-    transfer.timestamp + 60 >= take.proposed_at && net(fusd_asset) == fusd && fee_fits
+    transfer.timestamp + 60 >= since && net(fusd_asset) == fusd && fee_fits
 }
 
 #[cfg(test)]

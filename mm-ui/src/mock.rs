@@ -66,6 +66,9 @@ pub fn settings() -> Settings {
             min_usdt_warning: 500.0,
             cancel_on_quit: true,
             notify_hedge_failure: true,
+            max_fills_per_hour: 30.0,
+            max_hedge_failures_per_hour: 3.0,
+            max_daily_loss_usd: 100.0,
         },
     }
 }

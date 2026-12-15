@@ -64,6 +64,22 @@ const HEDGE_FRESH: i64 = 30;
 const CONFIRMATIONS: u8 = 10;
 /// How long the result of the "Test" button stands in for the wallet's own status line.
 const TEST_SHOWN: Duration = Duration::from_secs(15);
+/// How long a swap whose accept got no clear answer is looked for in the wallet's history, in seconds, before it
+/// is taken never to have been sent. A swap our own wallet sends is in its history at once, unconfirmed.
+const UNKNOWN_SWAP_GIVE_UP: i64 = 600;
+/// The window over which swaps and given-up hedges are counted against their limits, in seconds.
+const LIMIT_WINDOW: i64 = 3600;
+
+/// How answering one swap proposal ended.
+enum Answer {
+    /// The wallet accepted it: what changed hands, and the swap's transaction.
+    Accepted(swap::Fill, String),
+    /// Turned down, by our checks or by the wallet. Zano Trade is told.
+    Refused(anyhow::Error),
+    /// The wallet was asked and gave no clear answer: the swap may be on the chain. Zano Trade is not told, and
+    /// the wallet's history settles it, see `settle_unknown_swaps`.
+    Unknown(anyhow::Error),
+}
 
 /// What the engine is told from outside.
 pub enum Command {
@@ -185,6 +201,12 @@ struct Engine<'a> {
     newest_hedged_fill: Option<i64>,
     /// Why the exchange could not be asked about the hedge that is called for, if it could not.
     hedge_trouble: Option<String>,
+    /// Swaps whose accept got no clear answer and that the wallet's history has not settled yet. Nothing is
+    /// quoted or answered while there are any.
+    unknown_swaps: usize,
+    /// Unhedged exposure is counted from this moment, Unix seconds. Kept in the database, so that a restart does
+    /// not wipe it; only a person accepting the exposure moves it, see `accept_exposure`.
+    exposure_since: i64,
 }
 
 /// Runs until told to stop, handing every fresh view of the world to `publish` and, while it starts up, every
@@ -202,6 +224,7 @@ pub fn run(
     publish: &dyn Fn(AppData),
     on_loading: &dyn Fn(Loading),
 ) -> Result<()> {
+    let exposure_since = db::exposure_since(&db)?;
     let mut engine = Engine {
         node_url: config.settings.node_url.clone(),
         fallback_node: FALLBACK_NODE.to_owned(),
@@ -255,6 +278,8 @@ pub fn run(
         sync_from: None,
         newest_hedged_fill: None,
         hedge_trouble: None,
+        unknown_swaps: 0,
+        exposure_since,
     };
     let outcome = 'rounds: loop {
         let mut data = match engine.refresh() {
@@ -392,13 +417,7 @@ impl Engine<'_> {
                     (failed("Zano Trade market data", error), None)
                 }
             };
-        let fair = match settings.reference {
-            ReferenceSource::ExchangeMid => reference
-                .and_then(|price| quote::decimal(settings.fusd_value_usd)?.checked_div(price)),
-            ReferenceSource::DexMid => dex_mid,
-            // shortcut: the settings have no field for a manual price yet, so this choice gives no fair value.
-            ReferenceSource::Manual => None,
-        };
+        let fair = self.fair(settings.reference, dex_mid);
         market.fair_price = fair.map_or(0.0, float);
 
         if synced {
@@ -776,7 +795,11 @@ impl Engine<'_> {
         };
         let zano_value =
             reference.and_then(|price| (zano_total + on_exchange("ZANO")).checked_mul(price));
-        let stable_value = quote::decimal(settings.fusd_value_usd)
+        let fusd_usd = self
+            .reference
+            .map(|prices| prices.fusd_usdt)
+            .or_else(|| quote::decimal(settings.fusd_value_usd));
+        let stable_value = fusd_usd
             .and_then(|value| (fusd_total + on_exchange("FUSD")).checked_mul(value))
             .map(|fusd_value| fusd_value + on_exchange("USDT"));
         let lean = match (zano_value, stable_value) {
@@ -785,29 +808,49 @@ impl Engine<'_> {
             }
             _ => Decimal::ZERO,
         };
+        // The dearest our asks can be, so that fUSD sized from ZANO by it is never more than meant.
+        let dearest = |fair: Decimal| {
+            let widest = settings
+                .levels
+                .iter()
+                .map(|level| level.offset_pct)
+                .fold(0.0, f64::max);
+            let over_fair = Decimal::ONE_HUNDRED + quote::decimal(widest)? + lean.abs();
+            fair.checked_mul(over_fair)?
+                .checked_div(Decimal::ONE_HUNDRED)
+        };
         // Sized to what could be hedged, if that is asked for: bids by the ZANO a hedge could buy back, asks by
         // the fUSD whose ZANO a hedge could sell, counted at the dearest ask so that it is never more.
-        self.quote_caps =
-            self.hedge_capacity(settings)
+        self.quote_caps = self
+            .hedge_capacity(settings)
+            .zip(fair)
+            .and_then(|((buy, sell), fair)| Some((buy, sell.checked_div(dearest(fair)?)?)));
+        // With hedging off nothing covers a fill, so no side offers more than the unhedged exposure limit leaves
+        // room for: bids by the ZANO they may still pay out, asks by the fUSD whose ZANO they may still take in.
+        let hedging = settings.hedge.enabled && self.exchange_keys().is_some();
+        let room = if hedging {
+            None
+        } else {
+            quote::decimal(settings.risk.pause_unhedged_zano)
                 .zip(fair)
-                .and_then(|((buy, sell), fair)| {
-                    let widest = settings
-                        .levels
-                        .iter()
-                        .map(|level| level.offset_pct)
-                        .fold(0.0, f64::max);
-                    let over_fair = Decimal::ONE_HUNDRED + quote::decimal(widest)? + lean.abs();
-                    let dearest = fair
-                        .checked_mul(over_fair)?
-                        .checked_div(Decimal::ONE_HUNDRED)?;
-                    Some((buy, sell.checked_div(dearest)?))
-                });
+                .and_then(|(limit, fair)| {
+                    let pay_out = (limit + self.unhedged).max(Decimal::ZERO);
+                    let take_in = (limit - self.unhedged).max(Decimal::ZERO);
+                    Some((pay_out, take_in.checked_div(dearest(fair)?)?))
+                })
+        };
+        let (quotable_zano, quotable_fusd) = match room {
+            Some((zano_room, fusd_room)) => (zano.min(zano_room), fusd.min(fusd_room)),
+            None => (zano, fusd),
+        };
         let quotes_for = |zano, fusd| {
             fair.and_then(|fair| quote::quotes(fair, lean, settings, zano, fusd, fusd_decimals))
         };
         let wanted = match self.quote_caps {
-            Some((zano_cap, fusd_cap)) => quotes_for(zano.min(zano_cap), fusd.min(fusd_cap)),
-            None => quotes_for(zano, fusd),
+            Some((zano_cap, fusd_cap)) => {
+                quotes_for(quotable_zano.min(zano_cap), quotable_fusd.min(fusd_cap))
+            }
+            None => quotes_for(quotable_zano, quotable_fusd),
         };
         // A side the settings and the wallet would quote and that sizing leaves empty is worth a word.
         let lacks = |quotes: &Option<Vec<Quote>>, side| {
@@ -815,7 +858,9 @@ impl Engine<'_> {
                 .as_ref()
                 .is_some_and(|quotes| !quotes.iter().any(|quote| quote.side == side))
         };
-        let full = self.quote_caps.and_then(|_| quotes_for(zano, fusd));
+        let full = self
+            .quote_caps
+            .and_then(|_| quotes_for(quotable_zano, quotable_fusd));
         let cut = |side| full.is_some() && !lacks(&full, side) && lacks(&wanted, side);
         let unhedgeable = match (cut(dex::Side::Buy), cut(dex::Side::Sell)) {
             (true, true) => Some(("any quote", "nothing is")),
@@ -996,6 +1041,11 @@ impl Engine<'_> {
     ) -> Result<dex::UserPage> {
         let site = &settings.trade_endpoint;
         let mut page = dex::user_page(site, token, pair)?;
+        // Before anything else, swaps whose outcome is unknown are looked for in the wallet: they decide what we
+        // hold and what is owed a hedge, and while any is open nothing is quoted or answered.
+        if let Some(wallet) = swaps {
+            self.settle_unknown_swaps(wallet, site, token);
+        }
         // Taking first. A take that is out is looked after even when nothing else is done: it is withdrawn
         // when quoting is paused or on hold, since nobody then watches its price.
         if let Some(wallet) = swaps {
@@ -1428,9 +1478,10 @@ impl Engine<'_> {
     }
 
     /// Answers every swap proposal waiting on our orders: accepts those that are exactly our trade and turns the
-    /// rest down. Returns true if it did either, which changes our orders, our balances or both.
+    /// rest down. Returns true if it did either, which changes our orders, our balances or both. A swap the wallet
+    /// gave no clear answer on ends the round: nothing more is answered until its outcome is known.
     fn answer_swaps(
-        &self,
+        &mut self,
         wallet: &dyn SwapWallet,
         settings: &Settings,
         token: &str,
@@ -1458,8 +1509,8 @@ impl Engine<'_> {
             }
             answered = true;
             let hedge = settings.hedge.enabled && self.exchange_keys().is_some();
-            match self.answer_swap(wallet, page, tip, proposal_hex, fair, hedge) {
-                Ok((fill, swap_tx)) => {
+            match self.answer_swap(wallet, settings, page, tip, proposal_hex, fair, hedge) {
+                Answer::Accepted(fill, swap_tx) => {
                     let verb = if tip.side == dex::Side::Buy {
                         "sold"
                     } else {
@@ -1472,8 +1523,10 @@ impl Engine<'_> {
                         fill.zano,
                         tip.connected_order_id
                     );
+                    // The next proposal in this round is judged against the exposure this one left.
+                    self.update_books();
                 }
-                Err(reason) => {
+                Answer::Refused(reason) => {
                     log::warn!(
                         "swap {} on order {} refused: {reason:#}",
                         tip.id,
@@ -1488,22 +1541,89 @@ impl Engine<'_> {
                         );
                     }
                 }
+                Answer::Unknown(error) => {
+                    log::error!(
+                        "swap {} on order {}: the wallet gave no clear answer and the swap may have gone through \
+                         ({error:#}). Nothing more is answered until the wallet's history settles it",
+                        tip.id,
+                        tip.connected_order_id
+                    );
+                    self.unknown_swaps += 1;
+                    break;
+                }
             }
         }
         answered
     }
 
-    /// Checks one proposal and, if it passes, has the wallet accept it. Returns what changed hands and the swap's
-    /// transaction on the chain, or the reason nothing did.
+    /// Checks one proposal and, if it passes, has the wallet accept it. A wallet that turned it down, like a check
+    /// that failed, refuses it; a wallet that gave no clear answer leaves its outcome unknown.
+    #[allow(clippy::too_many_arguments)]
     fn answer_swap(
         &self,
         wallet: &dyn SwapWallet,
+        settings: &Settings,
         page: &dex::UserPage,
         tip: &dex::ApplyTip,
         proposal_hex: &str,
         fair: Decimal,
         hedge: bool,
-    ) -> Result<(swap::Fill, String)> {
+    ) -> Answer {
+        let (order_id, logged, fill, zano_usd) =
+            match self.judge_swap(wallet, settings, page, tip, proposal_hex, fair, hedge) {
+                Ok(judged) => judged,
+                Err(reason) => return Answer::Refused(reason),
+            };
+
+        // From here the swap is ours to finish. It is noted before the wallet is asked, so that no crash in
+        // between can lead to it being answered twice.
+        let noted = db::fill_started(
+            &self.db, tip.id, order_id, &logged, &fill, fair, zano_usd, hedge, unix_now(),
+        );
+        if let Err(error) = noted {
+            return Answer::Refused(error.context("the fill log cannot take it"));
+        }
+        match wallet.accept_swap(proposal_hex) {
+            Ok(swap_tx) => {
+                if let Err(error) = db::fill_answered(&self.db, tip.id, Ok(&swap_tx)) {
+                    log::error!(
+                        "swap {} went through as {swap_tx} but the fill log could not take it: {error:#}",
+                        tip.id
+                    );
+                }
+                Answer::Accepted(fill, swap_tx)
+            }
+            // The wallet answered no: nothing was sent.
+            Err(error) if crate::rpc::refused(&error) => {
+                let reason = format!("{error:#}");
+                if let Err(error) = db::fill_answered(&self.db, tip.id, Err(&reason)) {
+                    log::error!(
+                        "the fill log could not take the failure of swap {}: {error:#}",
+                        tip.id
+                    );
+                }
+                Answer::Refused(error.context("the wallet did not accept it"))
+            }
+            // No answer in time, or one that cannot be read: the swap may be on the chain. The fill stays without
+            // an outcome, which is how the log marks an unknown one.
+            Err(error) => Answer::Unknown(error),
+        }
+    }
+
+    /// Everything a proposal must pass before the wallet is asked: it names an order the engine placed, it is
+    /// exactly that order's trade within what is still open of it, and taking it breaks no risk limit. Returns
+    /// the order's ID and record, what would change hands, and the reference price to note with it.
+    #[allow(clippy::too_many_arguments)]
+    fn judge_swap(
+        &self,
+        wallet: &dyn SwapWallet,
+        settings: &Settings,
+        page: &dex::UserPage,
+        tip: &dex::ApplyTip,
+        proposal_hex: &str,
+        fair: Decimal,
+        hedge: bool,
+    ) -> Result<(u64, db::LoggedOrder, swap::Fill, Decimal)> {
         let (Some(session), Some(reference), Some(network_fee)) =
             (&self.session, &self.reference, self.network_fee)
         else {
@@ -1524,10 +1644,13 @@ impl Engine<'_> {
         let proposal = wallet
             .swap_info(proposal_hex)
             .context("the wallet cannot read the proposal")?;
+        // The site takes a swap off the order only once it is confirmed there. Swaps accepted before, in this
+        // round or in one whose confirmation did not get through, are spoken for all the same.
+        let spoken_for = db::unconfirmed_on(&self.db, on_site.id)?;
         let ours = swap::Ours {
             side: logged.side,
             price: logged.price,
-            left: on_site.left,
+            left: on_site.left - spoken_for,
         };
         let fill = swap::check(
             &proposal,
@@ -1539,40 +1662,150 @@ impl Engine<'_> {
             network_fee,
         )
         .map_err(anyhow::Error::msg)?;
+        if let Some(reason) = self.swap_limit(settings, logged.side, fill.zano, hedge) {
+            anyhow::bail!(reason);
+        }
+        Ok((on_site.id, logged, fill, reference.zano_usdt))
+    }
 
-        // From here the swap is ours to finish. It is noted before the wallet is asked, so that no crash in
-        // between can lead to it being answered twice.
-        db::fill_started(
-            &self.db,
-            tip.id,
-            on_site.id,
-            &logged,
-            &fill,
-            fair,
-            reference.zano_usdt,
-            hedge,
-            unix_now(),
-        )?;
-        match wallet.accept_swap(proposal_hex) {
-            Ok(swap_tx) => {
-                if let Err(error) = db::fill_answered(&self.db, tip.id, Ok(&swap_tx)) {
-                    log::error!(
-                        "swap {} went through as {swap_tx} but the fill log could not take it: {error:#}",
-                        tip.id
-                    );
+    /// Why taking a swap of `zano` on our `side` would break a risk limit, if it would. Checked before each swap,
+    /// so that no number of swaps in one round can go past a limit that the round's hold check saw as clear.
+    fn swap_limit(
+        &self,
+        settings: &Settings,
+        side: dex::Side,
+        zano: Decimal,
+        hedge: bool,
+    ) -> Option<String> {
+        let most = settings.risk.max_fills_per_hour;
+        if most > 0.0 {
+            match db::fills_since(&self.db, unix_now() - LIMIT_WINDOW) {
+                Ok(count) if (count as f64) < most => {}
+                Ok(count) => {
+                    return Some(format!(
+                        "{count} swaps in the last hour already, the most allowed is {most}"
+                    ));
                 }
-                Ok((fill, swap_tx))
+                Err(error) => return Some(format!("the fill log cannot be read: {error:#}")),
             }
+        }
+        // With hedging on, the swap is hedged at once and quotes are sized to what the exchange can take. With it
+        // off, nothing covers it: it may not take unhedged exposure past the limit, though it may bring it back.
+        if !hedge {
+            let after = self.unhedged
+                + match side {
+                    dex::Side::Sell => zano,
+                    dex::Side::Buy => -zano,
+                };
+            let Some(limit) = quote::decimal(settings.risk.pause_unhedged_zano) else {
+                return Some("the unhedged exposure limit is not a usable number".to_owned());
+            };
+            if after.abs() > limit && after.abs() > self.unhedged.abs() {
+                return Some(format!(
+                    "it would take unhedged exposure to {} ZANO, past the limit of {limit}",
+                    after.round_dp(2)
+                ));
+            }
+        }
+        None
+    }
+
+    /// Looks in the wallet's history for the swaps whose accept got no clear answer. One found there went through:
+    /// it is booked as a fill, so it is confirmed to Zano Trade, counted and hedged like any other (a hedge that
+    /// is too late by then is given up and its ZANO stays as exposure). One still missing long after its accept was
+    /// never sent, and is turned down on the site. Until all are settled, nothing is quoted or answered.
+    fn settle_unknown_swaps(&mut self, wallet: &dyn SwapWallet, site: &str, token: &str) {
+        let unknown = match db::unanswered_fills(&self.db) {
+            Ok(unknown) => unknown,
             Err(error) => {
-                let reason = format!("{error:#}");
-                if let Err(error) = db::fill_answered(&self.db, tip.id, Err(&reason)) {
-                    log::error!(
-                        "the fill log could not take the failure of swap {}: {error:#}",
-                        tip.id
-                    );
-                }
-                Err(error.context("the wallet did not accept it"))
+                log::error!("the fill log cannot be read for swaps of unknown outcome: {error:#}");
+                return;
             }
+        };
+        self.unknown_swaps = unknown.len();
+        let Some(decimals) = self.session.as_ref().map(|session| session.fusd_decimals) else {
+            return;
+        };
+        if unknown.is_empty() {
+            return;
+        }
+        let recent = match wallet.recent(HISTORY_SHOWN) {
+            Ok(recent) => recent,
+            Err(error) => {
+                log::warn!(
+                    "{} swap(s) of unknown outcome wait, the wallet's history cannot be read: {error:#}",
+                    unknown.len()
+                );
+                return;
+            }
+        };
+        // The proposer pays the network fee in full (see swap::check); any fee on our side up to twice today's
+        // still counts, as for takes.
+        let max_fee = self.network_fee.map_or(20_000_000_000, |fee| fee * 2);
+        let now = unix_now();
+        let (mut waiting, mut settled) = (0, false);
+        for swap in &unknown {
+            let found = recent.iter().find(|transfer| {
+                take::moved(
+                    transfer,
+                    swap.side,
+                    swap.fusd,
+                    swap.zano,
+                    None,
+                    max_fee,
+                    swap.started_at,
+                    FUSD,
+                    decimals,
+                ) && !db::swap_known(&self.db, &transfer.tx_hash).unwrap_or(true)
+            });
+            let outcome = match found {
+                Some(transfer) => {
+                    log::warn!(
+                        "swap {} went through after all, as {}: it is in the wallet's history",
+                        swap.transaction_id,
+                        transfer.tx_hash
+                    );
+                    db::fill_answered(&self.db, swap.transaction_id, Ok(&transfer.tx_hash))
+                }
+                None if now - swap.started_at >= UNKNOWN_SWAP_GIVE_UP => {
+                    log::warn!(
+                        "swap {} is not in the wallet's history {} s after it was accepted: the wallet never sent \
+                         it, so it is turned down",
+                        swap.transaction_id,
+                        now - swap.started_at
+                    );
+                    if let Err(error) = dex::cancel_transaction(site, token, swap.transaction_id) {
+                        log::warn!(
+                            "the refusal of swap {} did not reach Zano Trade: {error:#}",
+                            swap.transaction_id
+                        );
+                    }
+                    db::fill_answered(
+                        &self.db,
+                        swap.transaction_id,
+                        Err("the wallet gave no clear answer and the swap never showed in its history"),
+                    )
+                }
+                None => {
+                    waiting += 1;
+                    continue;
+                }
+            };
+            match outcome {
+                Ok(()) => settled = true,
+                Err(error) => {
+                    log::error!(
+                        "the fill log could not take how swap {} ended: {error:#}",
+                        swap.transaction_id
+                    );
+                    waiting += 1;
+                }
+            }
+        }
+        self.unknown_swaps = waiting;
+        // A swap found to have gone through changes the exposure the next proposal is judged against.
+        if settled {
+            self.update_books();
         }
     }
 
@@ -1610,8 +1843,9 @@ impl Engine<'_> {
     }
 
     /// Works out from the logs how every fill stands with its hedge and how much ZANO is still owed one, and
-    /// from that the exposure nothing covers: what is owed a hedge, plus this session's fills that were taken
-    /// with hedging off and so never will be hedged.
+    /// from that the exposure nothing covers: what is owed a hedge, plus the fills taken with hedging off and the
+    /// hedges given up since `exposure_since`. That moment is kept in the database, so a restart, which may
+    /// happen with nobody watching, does not wipe the exposure; a person accepts it, see `accept_exposure`.
     fn update_books(&mut self) {
         let read = || {
             anyhow::Ok((
@@ -1637,11 +1871,11 @@ impl Engine<'_> {
         // Exposure nothing will hedge: fills taken with hedging off, and hedges that were given up.
         let unwanted = fills
             .iter()
-            .filter(|fill| !fill.wanted && fill.time >= self.session_start)
+            .filter(|fill| !fill.wanted && fill.time >= self.exposure_since)
             .map(|fill| fill.zano);
         let given_up = cancellations
             .iter()
-            .filter(|cancelled| cancelled.time >= self.session_start)
+            .filter(|cancelled| cancelled.time >= self.exposure_since)
             .map(|cancelled| cancelled.zano);
         self.unhedged = books.owed + unwanted.chain(given_up).sum::<Decimal>();
         self.newest_hedged_fill = fills
@@ -1719,8 +1953,14 @@ impl Engine<'_> {
     }
 
     /// Why quotes must not be on the book right now, if there is a reason: the prices they rest on cannot be
-    /// trusted.
+    /// trusted, what we hold is not known, or a risk limit has been reached.
     fn hold_reason(&self, settings: &Settings) -> Option<String> {
+        if self.unknown_swaps > 0 {
+            return Some(format!(
+                "the outcome of {} swap(s) is not known yet; looking for them in the wallet's history",
+                self.unknown_swaps
+            ));
+        }
         let Some(reference) = &self.reference else {
             return Some("no reference price yet".to_owned());
         };
@@ -1742,11 +1982,109 @@ impl Engine<'_> {
         let limit = quote::decimal(settings.risk.pause_unhedged_zano);
         if !limit.is_some_and(|limit| self.unhedged.abs() <= limit) {
             return Some(format!(
-                "unhedged exposure is {} ZANO",
-                self.unhedged.round_dp(2)
+                "unhedged exposure is {} ZANO, past the limit of {}. To accept it and carry on, pause quoting and \
+                 switch it on again",
+                self.unhedged.round_dp(2),
+                settings.risk.pause_unhedged_zano
             ));
         }
+        self.limit_reached(settings, reference)
+    }
+
+    /// Which of the limits on activity has been reached, if one has: swaps or given-up hedges in the last hour, or
+    /// today's loss. Each lifts by itself, as the hour moves on or at midnight UTC.
+    fn limit_reached(&self, settings: &Settings, reference: &Reference) -> Option<String> {
+        let now = unix_now();
+        let risk = &settings.risk;
+        if risk.max_fills_per_hour > 0.0 {
+            match db::fills_since(&self.db, now - LIMIT_WINDOW) {
+                Ok(count) if (count as f64) < risk.max_fills_per_hour => {}
+                Ok(count) => {
+                    return Some(format!(
+                        "{count} swaps in the last hour, the most allowed is {}",
+                        risk.max_fills_per_hour
+                    ));
+                }
+                Err(error) => return Some(format!("the fill log cannot be read: {error:#}")),
+            }
+        }
+        if risk.max_hedge_failures_per_hour > 0.0 {
+            match db::hedge_cancellations(&self.db) {
+                Ok(cancellations) => {
+                    let failed = cancellations
+                        .iter()
+                        .filter(|cancelled| cancelled.time >= now - LIMIT_WINDOW)
+                        .count();
+                    if failed as f64 >= risk.max_hedge_failures_per_hour {
+                        return Some(format!(
+                            "{failed} hedges given up in the last hour, the most allowed is {}",
+                            risk.max_hedge_failures_per_hour
+                        ));
+                    }
+                }
+                Err(error) => return Some(format!("the hedge log cannot be read: {error:#}")),
+            }
+        }
+        if risk.max_daily_loss_usd > 0.0 {
+            let read = || anyhow::Ok((db::fills(&self.db)?, db::executions(&self.db)?));
+            match read() {
+                Ok((fills, executions)) => {
+                    let today = report::today_usd(
+                        &fills,
+                        &executions,
+                        now,
+                        reference.zano_usdt,
+                        reference.fusd_usdt,
+                    );
+                    if quote::decimal(risk.max_daily_loss_usd).is_some_and(|most| -today > most) {
+                        return Some(format!(
+                            "today's trading is down {} USD at today's prices, past the daily limit of {}; \
+                             quoting resumes at midnight UTC",
+                            (-today).round_dp(2),
+                            risk.max_daily_loss_usd
+                        ));
+                    }
+                }
+                Err(error) => {
+                    return Some(format!("the fill and hedge logs cannot be read: {error:#}"));
+                }
+            }
+        }
         None
+    }
+
+    /// Fair value in ZANO per fUSD by the reference the settings name, `dex_mid` being Zano Trade's own mid price.
+    fn fair(&self, source: ReferenceSource, dex_mid: Option<Decimal>) -> Option<Decimal> {
+        match source {
+            // fUSD at what it trades for on NonKYC, not at a fixed value: off its peg by less than the hold allows,
+            // it is still worth only that, and quotes around a fixed dollar would overpay for it.
+            ReferenceSource::ExchangeMid => self
+                .reference
+                .and_then(|prices| fair_value(prices.fusd_usdt, prices.zano_usdt)),
+            ReferenceSource::DexMid => dex_mid,
+            // shortcut: the settings have no field for a manual price yet, so this choice gives no fair value.
+            ReferenceSource::Manual => None,
+        }
+    }
+
+    /// Whether unhedged exposure is past the limit the settings set for it.
+    fn exposure_past_limit(&self) -> bool {
+        !quote::decimal(self.config.settings.risk.pause_unhedged_zano)
+            .is_some_and(|limit| self.unhedged.abs() <= limit)
+    }
+
+    /// A person has accepted the unhedged exposure that built up: it is counted afresh from `now`, in this run and
+    /// the next. What is still owed a hedge stays owed.
+    fn accept_exposure(&mut self, now: i64) {
+        log::warn!(
+            "unhedged exposure of {} ZANO accepted, counting afresh from now",
+            self.unhedged.round_dp(2)
+        );
+        if let Err(error) = db::set_exposure_since(&self.db, now) {
+            log::error!("the accepted exposure could not be written down, a restart counts it again: {error:#}");
+        }
+        self.exposure_since = now;
+        self.update_books();
     }
 
     /// Stops keeping quotes up for `reason` and takes `orders`, ours on the book, off it: with nobody pricing
@@ -1800,6 +2138,11 @@ impl Engine<'_> {
     fn apply(&mut self, action: UiAction, data: &mut AppData, publish: &dyn Fn(AppData)) {
         match action {
             UiAction::SetQuoting(on) => {
+                // Switching quoting on in the window while unhedged exposure is past its limit is a person
+                // accepting it: it is counted afresh from here.
+                if on && self.exposure_past_limit() {
+                    self.accept_exposure(unix_now());
+                }
                 // Without a node the switch is taken but nothing can be quoted, and the window says so at once.
                 let hold = (on && !self.node_up).then(|| NO_NODE.to_owned());
                 (self.quoting, self.requote_now, self.hold) = (on, on, hold.clone());
@@ -2280,7 +2623,8 @@ impl Engine<'_> {
                         "the order traded {} of {} ZANO within the largest slippage of {} %",
                         order.executed, open.quantity, settings.hedge.max_slippage_pct
                     );
-                    return self.cancel_hedge(&reason, now);
+                    let unfilled = (open.side, open.quantity, order.executed);
+                    return self.cancel_hedge(&reason, now, Some(unfilled));
                 }
                 return Ok(());
             }
@@ -2322,9 +2666,9 @@ impl Engine<'_> {
             Ok(Some(plan)) if self.hedge_fresh(now)? => plan,
             Ok(Some(_)) => {
                 let reason = format!("no order went out within {HEDGE_FRESH} s of the fill");
-                return self.cancel_hedge(&reason, now);
+                return self.cancel_hedge(&reason, now, None);
             }
-            Err(reason) => return self.cancel_hedge(&reason, now),
+            Err(reason) => return self.cancel_hedge(&reason, now, None),
         };
         // On record before it is sent, under a name the exchange keeps: should the answer get lost, the order is
         // found again under that name instead of being placed a second time.
@@ -2361,6 +2705,7 @@ impl Engine<'_> {
                 self.cancel_hedge(
                     &format!("the exchange turned the order down ({error:#})"),
                     now,
+                    None,
                 )
             }
             Err(error) => {
@@ -2382,16 +2727,31 @@ impl Engine<'_> {
 
     /// Gives up on hedging what is owed one: it is noted as cancelled and stays as exposure. A hedge that failed
     /// is not made later, when the price may have moved: that would be another trade than the fill was quoted for.
-    fn cancel_hedge(&mut self, reason: &str, now: i64) -> Result<()> {
+    ///
+    /// `unfilled` names the order that failed, by its side, quantity and what it traded, when only its part is to
+    /// be given up: fills that came in while it was out were not part of it and are owed an attempt of their own.
+    /// Without it, everything owed is given up.
+    fn cancel_hedge(
+        &mut self,
+        reason: &str,
+        now: i64,
+        unfilled: Option<(dex::Side, Decimal, Decimal)>,
+    ) -> Result<()> {
         self.update_books();
-        if self.owed.is_zero() {
+        let zano = match unfilled {
+            Some((side, quantity, executed)) => {
+                hedge::unfilled_part(self.owed, side, quantity, executed)
+            }
+            None => self.owed,
+        };
+        if zano.is_zero() {
             return Ok(());
         }
-        db::hedge_cancelled(&self.db, self.owed, reason, now)?;
+        db::hedge_cancelled(&self.db, zano, reason, now)?;
         let what = format!(
             "{} ZANO that were to be {} stay unhedged: {reason}",
-            self.owed.abs().round_dp(4),
-            if self.owed.is_sign_positive() {
+            zano.abs().round_dp(4),
+            if zano.is_sign_positive() {
                 "sold"
             } else {
                 "bought back"
@@ -2657,6 +3017,15 @@ fn float(value: Decimal) -> f64 {
     value.to_f64().unwrap_or(0.0)
 }
 
+/// Fair value in ZANO per fUSD from NonKYC's prices: USDT per fUSD over USDT per ZANO. None unless both are
+/// prices a market could have.
+fn fair_value(fusd_usdt: Decimal, zano_usdt: Decimal) -> Option<Decimal> {
+    if fusd_usdt <= Decimal::ZERO || zano_usdt <= Decimal::ZERO {
+        return None;
+    }
+    fusd_usdt.checked_div(zano_usdt)
+}
+
 /// The first `head` characters and the last 4 of a long address or hash: "ZxC4…9tQe".
 fn shorten(text: &str, head: usize) -> String {
     match (
@@ -2846,6 +3215,8 @@ mod tests {
             sync_from: None,
             newest_hedged_fill: None,
             hedge_trouble: None,
+            unknown_swaps: 0,
+            exposure_since: 0,
         }
     }
 
@@ -3110,6 +3481,10 @@ mod tests {
         proposals: HashMap<String, swap::Proposal>,
         accepted: std::cell::RefCell<Vec<String>>,
         out_of_funds: std::cell::Cell<bool>,
+        /// Makes it send the swap and lose its answer, as when the call times out after the wallet acted.
+        loses_answer: std::cell::Cell<bool>,
+        /// Makes it give no answer and do nothing.
+        hangs: std::cell::Cell<bool>,
         /// The swaps it was asked to propose.
         proposed: std::cell::RefCell<Vec<String>>,
         /// Its transactions, newest first.
@@ -3125,12 +3500,43 @@ mod tests {
         }
 
         fn accept_swap(&self, proposal_hex: &str) -> Result<String> {
+            if self.out_of_funds.get() {
+                // The wallet's own answer: it turned the call down.
+                return Err(crate::rpc::Refused(
+                    "ionic_swap_accept_proposal: WALLET_RPC_ERROR_CODE_NOT_ENOUGH_MONEY".to_owned(),
+                )
+                .into());
+            }
             anyhow::ensure!(
-                !self.out_of_funds.get(),
-                "WALLET_RPC_ERROR_CODE_NOT_ENOUGH_MONEY"
+                !self.hangs.get(),
+                "ionic_swap_accept_proposal: timed out"
             );
             self.accepted.borrow_mut().push(proposal_hex.to_owned());
-            Ok(format!("{proposal_hex}{}", "0".repeat(62)))
+            let swap_tx = format!("{proposal_hex}{}", "0".repeat(62));
+            if self.loses_answer.get() {
+                // Sent, so it is in the wallet's history, as what it changed there.
+                let proposal = &self.proposals[proposal_hex];
+                let part = |funds: &swap::Funds, is_income| wallet::Subtransfer {
+                    amount: funds.amount,
+                    asset_id: funds.asset_id.clone(),
+                    is_income,
+                };
+                let parts = (proposal.to_finalizer.iter().map(|funds| part(funds, true)))
+                    .chain(proposal.to_initiator.iter().map(|funds| part(funds, false)));
+                self.transfers.borrow_mut().insert(
+                    0,
+                    wallet::Transfer {
+                        tx_hash: swap_tx,
+                        height: 0,
+                        timestamp: unix_now(),
+                        tx_type: 0,
+                        is_mining: false,
+                        subtransfers: parts.collect(),
+                    },
+                );
+                anyhow::bail!("ionic_swap_accept_proposal: timed out");
+            }
+            Ok(swap_tx)
         }
 
         fn propose_swap(
@@ -4009,7 +4415,10 @@ mod tests {
         engine.unhedged = d("-150.01");
         assert_eq!(
             engine.hold_reason(&settings).as_deref(),
-            Some("unhedged exposure is -150.01 ZANO")
+            Some(
+                "unhedged exposure is -150.01 ZANO, past the limit of 150. To accept it and carry on, pause \
+                 quoting and switch it on again"
+            )
         );
     }
 
@@ -4476,5 +4885,379 @@ mod tests {
         );
 
         std::fs::remove_file(&file).unwrap();
+    }
+
+    /// A swap proposal that pays us `receive` for `pay`, each an asset and an amount in atomic units, with the
+    /// network fee paid by the proposer.
+    fn proposal(receive: (&str, u64), pay: (&str, u64)) -> swap::Proposal {
+        let funds = |(asset_id, amount): (&str, u64)| {
+            vec![swap::Funds {
+                asset_id: asset_id.to_owned(),
+                amount,
+            }]
+        };
+        swap::Proposal {
+            to_finalizer: funds(receive),
+            to_initiator: funds(pay),
+            fee_paid_by_a: 10_000_000_000,
+        }
+    }
+
+    /// A match on one of our orders as Zano Trade lists it, with the taker's proposal.
+    fn tip(id: u64, taker: &str, order: u64, left: &str, proposal: &str) -> Value {
+        json!({"id": id, "type": taker, "price": "0", "left": left, "connected_order_id": order,
+            "transaction": true, "hex_raw_proposal": proposal})
+    }
+
+    /// An engine quoting on a fake Zano Trade around a fair value of 0.18, its six orders placed: level 1 is the
+    /// bid 1000 at 0.17946 and the ask 1001 at 0.18054, 500 fUSD each; level 2 the bid 1002 and the ask 1003 at
+    /// 0.18108, 1000 fUSD each. `adjust` changes the settings first.
+    fn swap_desk(
+        adjust: impl FnOnce(&mut Settings),
+    ) -> (Engine<'static>, Arc<Mutex<FakeDex>>, Settings, Vec<Quote>) {
+        let (site, dex) = fake_dex();
+        let mut engine = engine(Path::new("unused"));
+        engine.config.settings.trade_endpoint = site;
+        engine.config.settings.min_requote_secs = 3600.0; // one set of orders for the whole test
+        adjust(&mut engine.config.settings);
+        let settings = engine.config.settings.clone();
+        let wanted =
+            quote::quotes(d("0.18"), d("0"), &settings, d("100000"), d("100000"), 4).unwrap();
+        (engine.quoting, engine.requote_now) = (true, true);
+        swap_round(&mut engine, &settings, &wanted, &FakeWallet::default());
+        dex.lock().unwrap().calls.clear();
+        (engine, dex, settings, wanted)
+    }
+
+    fn swap_round(
+        engine: &mut Engine,
+        settings: &Settings,
+        wanted: &[Quote],
+        wallet: &FakeWallet,
+    ) -> dex::UserPage {
+        engine
+            .quote_round(settings, "token", 643, Some(d("0.18")), Some(wanted), Some(wallet))
+            .unwrap()
+    }
+
+    /// Logs a swap on our order 1 as the engine logs an accepted one, `ago` seconds back: we sold `fusd` for `zano`
+    /// or, with `zano` negative, bought it. `hedge` says whether hedging was on.
+    fn log_fill(engine: &Engine, id: u64, fusd: &str, zano: &str, hedge: bool, ago: i64) {
+        let side = if zano.starts_with('-') {
+            dex::Side::Buy
+        } else {
+            dex::Side::Sell
+        };
+        let order = db::LoggedOrder {
+            side,
+            level: 1,
+            price: d("0.18"),
+        };
+        let fill = swap::Fill {
+            fusd: d(fusd),
+            zano: d(zano).abs(),
+        };
+        let started = unix_now() - ago;
+        db::fill_started(&engine.db, id, 1, &order, &fill, d("0.18"), d("5.5"), hedge, started).unwrap();
+        db::fill_answered(&engine.db, id, Ok(&format!("tx{id}"))).unwrap();
+    }
+
+    #[test]
+    fn a_swap_whose_answer_was_lost_is_found_in_the_wallet_and_booked_not_refused() {
+        // Hedging is off and unhedged exposure may reach 20 ZANO.
+        let (mut engine, dex, settings, wanted) =
+            swap_desk(|settings| settings.risk.pause_unhedged_zano = 20.0);
+        let calls = || std::mem::take(&mut dex.lock().unwrap().calls);
+        let mut wallet = FakeWallet::default();
+        // "aa" takes 100 fUSD from our ask 1001 at 0.18054 for 18.054 ZANO, "bb" 50 fUSD of it for 9.027.
+        wallet.proposals.insert("aa".to_owned(), proposal((ZANO, 18_054_000_000_000), (FUSD, 1_000_000)));
+        wallet.proposals.insert("bb".to_owned(), proposal((ZANO, 9_027_000_000_000), (FUSD, 500_000)));
+        dex.lock().unwrap().tips =
+            vec![tip(9001, "buy", 1001, "100", "aa"), tip(9002, "buy", 1001, "50", "bb")];
+
+        // The wallet sends "aa" but its answer is lost. The swap is neither confirmed nor refused, and nothing
+        // more is answered: "bb" waits.
+        wallet.loses_answer.set(true);
+        swap_round(&mut engine, &settings, &wanted, &wallet);
+        wallet.loses_answer.set(false);
+        assert_eq!(calls(), Vec::<String>::new());
+        assert_eq!(*wallet.accepted.borrow(), ["aa"]);
+        assert!(!db::fill_known(&engine.db, 9002).unwrap());
+        assert_eq!(
+            engine.hold_reason(&settings).as_deref(),
+            Some("the outcome of 1 swap(s) is not known yet; looking for them in the wallet's history")
+        );
+
+        // The next round finds it in the wallet's history: it went through, so it is confirmed to the site and
+        // counted at once. "bb" is judged on the exposure "aa" added, and would take it to 27.081 ZANO.
+        swap_round(&mut engine, &settings, &wanted, &wallet);
+        assert_eq!(calls(), ["refuse 9002", "confirm 9001"]);
+        assert_eq!(*wallet.accepted.borrow(), ["aa"]);
+        assert_eq!((engine.unknown_swaps, engine.unhedged), (0, d("18.054")));
+        let fills = engine.fills_view();
+        assert_eq!((fills.len(), fills[0].id, fills[0].swap_tx.as_str()), (1, 9001, "aa000000…0000"));
+        // Its transaction is now on record and cannot settle another swap.
+        assert!(db::swap_known(&engine.db, &format!("aa{}", "0".repeat(62))).unwrap());
+    }
+
+    #[test]
+    fn a_swap_that_never_shows_in_the_wallet_holds_quoting_and_is_then_turned_down() {
+        let (mut engine, dex, settings, wanted) = swap_desk(|_| {});
+        let calls = || std::mem::take(&mut dex.lock().unwrap().calls);
+        let mut wallet = FakeWallet::default();
+        wallet.proposals.insert("aa".to_owned(), proposal((ZANO, 18_054_000_000_000), (FUSD, 1_000_000)));
+        wallet.proposals.insert("bb".to_owned(), proposal((ZANO, 9_027_000_000_000), (FUSD, 500_000)));
+        dex.lock().unwrap().tips = vec![tip(9001, "buy", 1001, "100", "aa")];
+
+        // The wallet gives no answer at all.
+        wallet.hangs.set(true);
+        swap_round(&mut engine, &settings, &wanted, &wallet);
+        wallet.hangs.set(false);
+        assert_eq!((calls(), engine.unknown_swaps), (vec![], 1));
+
+        // While its outcome is unknown, our orders come off the book and no swap is answered.
+        dex.lock().unwrap().tips.push(tip(9002, "buy", 1001, "50", "bb"));
+        swap_round(&mut engine, &settings, &wanted, &wallet);
+        let noted = calls();
+        assert!(noted.len() == 6 && noted.iter().all(|call| call.starts_with("cancel ")), "{noted:?}");
+        assert!(engine.hold.as_deref().unwrap().starts_with("the outcome of 1 swap(s) is not known yet"));
+        assert!(wallet.accepted.borrow().is_empty());
+
+        // Ten minutes on it is still not in the wallet's history: the wallet never sent it, so it is turned down
+        // on the site. Quoting may go on. "bb" is refused as well, its order having come off the book.
+        engine
+            .db
+            .execute("UPDATE fills SET started_at = started_at - 601 WHERE transaction_id = 9001", [])
+            .unwrap();
+        swap_round(&mut engine, &settings, &wanted, &wallet);
+        assert_eq!(calls(), ["refuse 9001", "refuse 9002"]);
+        assert_eq!((engine.unknown_swaps, engine.hold_reason(&settings)), (0, None));
+        assert!(db::unanswered_fills(&engine.db).unwrap().is_empty());
+        // A swap that never happened counts as no fill at all.
+        assert_eq!(db::fills_since(&engine.db, 0).unwrap(), 0);
+        assert!(engine.fills_view().is_empty() && wallet.accepted.borrow().is_empty());
+    }
+
+    #[test]
+    fn swaps_in_one_round_are_judged_on_what_those_before_them_left() {
+        // Hedging is off and unhedged exposure may reach 120 ZANO.
+        let (mut engine, dex, settings, wanted) =
+            swap_desk(|settings| settings.risk.pause_unhedged_zano = 120.0);
+        let calls = || std::mem::take(&mut dex.lock().unwrap().calls);
+        let mut wallet = FakeWallet::default();
+        // "dd" and "ee" each take 300 fUSD of the 500 that our ask 1001 offers at 0.18054, for 54.162 ZANO. "ff"
+        // takes 600 fUSD from the ask 1003 at 0.18108 for 108.648 ZANO. "cc" sells 50 fUSD into our bid 1000 at
+        // 0.17946 for 8.973 ZANO.
+        wallet.proposals.insert("dd".to_owned(), proposal((ZANO, 54_162_000_000_000), (FUSD, 3_000_000)));
+        wallet.proposals.insert("ee".to_owned(), proposal((ZANO, 54_162_000_000_000), (FUSD, 3_000_000)));
+        wallet.proposals.insert("ff".to_owned(), proposal((ZANO, 108_648_000_000_000), (FUSD, 6_000_000)));
+        wallet.proposals.insert("cc".to_owned(), proposal((FUSD, 500_000), (ZANO, 8_973_000_000_000)));
+
+        // All three arrive in one round, and the site still shows 500 fUSD on 1001 until it hears of the first.
+        // "dd" is taken. "ee" would keep exposure within the limit but no longer fits in what is left of the
+        // order. "ff" fits its order and would take unhedged exposure to 162.81 ZANO.
+        dex.lock().unwrap().tips = vec![
+            tip(9001, "buy", 1001, "300", "dd"),
+            tip(9002, "buy", 1001, "300", "ee"),
+            tip(9003, "buy", 1003, "600", "ff"),
+        ];
+        swap_round(&mut engine, &settings, &wanted, &wallet);
+        assert_eq!(calls(), ["refuse 9002", "refuse 9003", "confirm 9001"]);
+        assert_eq!((wallet.accepted.borrow().clone(), engine.unhedged), (vec!["dd".to_owned()], d("54.162")));
+
+        // A swap that brings exposure down is taken.
+        dex.lock().unwrap().tips = vec![tip(9004, "sell", 1000, "50", "cc")];
+        swap_round(&mut engine, &settings, &wanted, &wallet);
+        assert_eq!(calls(), ["confirm 9004"]);
+        assert_eq!(engine.unhedged, d("45.189"));
+
+        // Past the limit, a swap may still bring exposure back, never take it further. With hedging on, the
+        // hedge covers it.
+        let mut tighter = settings.clone();
+        tighter.risk.pause_unhedged_zano = 40.0;
+        assert_eq!(engine.swap_limit(&tighter, dex::Side::Buy, d("1"), false), None);
+        assert_eq!(
+            engine.swap_limit(&tighter, dex::Side::Sell, d("1"), false).as_deref(),
+            Some("it would take unhedged exposure to 46.19 ZANO, past the limit of 40")
+        );
+        assert_eq!(engine.swap_limit(&tighter, dex::Side::Sell, d("1"), true), None);
+        // Two swaps were taken this hour; with two allowed, a third is not.
+        tighter.risk.max_fills_per_hour = 2.0;
+        assert_eq!(
+            engine.swap_limit(&tighter, dex::Side::Sell, d("1"), true).as_deref(),
+            Some("2 swaps in the last hour already, the most allowed is 2")
+        );
+    }
+
+    #[test]
+    fn quoting_holds_at_the_activity_limits_until_they_lift() {
+        /// The engine's settings with one activity limit set as `set` sets it and the others off.
+        fn only(engine: &Engine, set: impl FnOnce(&mut mm_ui::RiskSettings)) -> Settings {
+            let mut settings = engine.config.settings.clone();
+            settings.risk.max_fills_per_hour = 0.0;
+            settings.risk.max_hedge_failures_per_hour = 0.0;
+            settings.risk.max_daily_loss_usd = 0.0;
+            set(&mut settings.risk);
+            settings
+        }
+
+        // Swaps in the last hour. Each brings in ZANO worth what it cost: 100 fUSD for 18.2 ZANO at 5.5 USDT.
+        let engine = engine(Path::new("unused"));
+        let settings = only(&engine, |risk| risk.max_fills_per_hour = 2.0);
+        log_fill(&engine, 1, "100", "18.2", true, 0);
+        assert_eq!(engine.hold_reason(&settings), None);
+        log_fill(&engine, 2, "100", "18.2", true, 0);
+        assert_eq!(
+            engine.hold_reason(&settings).as_deref(),
+            Some("2 swaps in the last hour, the most allowed is 2")
+        );
+        engine.db.execute_batch("UPDATE fills SET started_at = started_at - 3601").unwrap();
+        assert_eq!(engine.hold_reason(&settings), None);
+
+        // Hedges given up in the last hour.
+        let engine = self::engine(Path::new("unused"));
+        let settings = only(&engine, |risk| risk.max_hedge_failures_per_hour = 3.0);
+        let give_up = || db::hedge_cancelled(&engine.db, d("5"), "the exchange refused it", unix_now()).unwrap();
+        give_up();
+        give_up();
+        assert_eq!(engine.hold_reason(&settings), None);
+        give_up();
+        assert_eq!(
+            engine.hold_reason(&settings).as_deref(),
+            Some("3 hedges given up in the last hour, the most allowed is 3")
+        );
+        engine.db.execute_batch("UPDATE hedge_cancellations SET time = time - 3601").unwrap();
+        assert_eq!(engine.hold_reason(&settings), None);
+
+        // Today's loss. 100 fUSD sold for 10 ZANO: at today's 1.001 USDT a fUSD and 5.5 a ZANO, 45.10 USD down.
+        let engine = self::engine(Path::new("unused"));
+        let settings = only(&engine, |risk| risk.max_daily_loss_usd = 40.0);
+        log_fill(&engine, 1, "100", "10", false, 0);
+        let held = engine.hold_reason(&settings).unwrap();
+        assert!(
+            held.starts_with("today's trading is down 45.1")
+                && held.ends_with(" USD at today's prices, past the daily limit of 40; quoting resumes at midnight UTC"),
+            "{held}"
+        );
+        assert_eq!(engine.hold_reason(&only(&engine, |risk| risk.max_daily_loss_usd = 50.0)), None);
+        // A loss from an earlier day does not count.
+        engine.db.execute_batch("UPDATE fills SET started_at = started_at - 86400").unwrap();
+        assert_eq!(engine.hold_reason(&settings), None);
+    }
+
+    #[test]
+    fn unhedged_exposure_outlives_a_restart_until_a_person_accepts_it() {
+        let mut engine = engine(Path::new("unused"));
+        let settings = engine.config.settings.clone(); // pauses above 150 ZANO
+        db::set_exposure_since(&engine.db, unix_now() - 3600).unwrap();
+        engine.exposure_since = db::exposure_since(&engine.db).unwrap();
+        // A swap taken with hedging off brought in 200 ZANO that nothing will hedge.
+        log_fill(&engine, 1, "1000", "200", false, 10);
+        engine.update_books();
+        assert_eq!(engine.unhedged, d("200"));
+        assert!(engine.hold_reason(&settings).unwrap().starts_with("unhedged exposure is 200 ZANO"));
+
+        // The app restarts, perhaps with nobody watching. The exposure is still there and still holds quoting.
+        engine.session_start = unix_now();
+        engine.exposure_since = db::exposure_since(&engine.db).unwrap();
+        engine.unhedged = Decimal::ZERO;
+        engine.update_books();
+        assert_eq!(engine.unhedged, d("200"));
+
+        // Switching quoting on in the window is a person accepting it: it is counted afresh from now, in this run
+        // and in the next.
+        let publish = |_: AppData| {};
+        engine.apply(UiAction::SetQuoting(true), &mut mm_ui::mock::app_data(), &publish);
+        assert_eq!(engine.unhedged, d("0"));
+        assert!(engine.quoting && engine.hold_reason(&settings).is_none());
+        assert_eq!(db::exposure_since(&engine.db).unwrap(), engine.exposure_since);
+        // Exposure taken on after that counts. Under the limit, switching quoting on again does not wipe it.
+        log_fill(&engine, 2, "250", "50", false, 0);
+        engine.update_books();
+        let accepted_at = engine.exposure_since;
+        engine.apply(UiAction::SetQuoting(false), &mut mm_ui::mock::app_data(), &publish);
+        engine.apply(UiAction::SetQuoting(true), &mut mm_ui::mock::app_data(), &publish);
+        assert_eq!((engine.unhedged, engine.exposure_since), (d("50"), accepted_at));
+    }
+
+    #[test]
+    fn a_hedge_that_trades_in_part_gives_up_only_what_it_was_for() {
+        let (api, exchange) = fake_exchange();
+        let mut engine = engine(Path::new("unused"));
+        engine.exchange_api = api;
+        engine.config.nonkyc_api_key = "key".to_owned();
+        engine.config.nonkyc_api_secret = "secret".to_owned();
+        let mut settings = engine.config.settings.clone();
+        settings.hedge.enabled = true;
+        settings.hedge.threshold_zano = 15.0;
+        engine.read_exchange_account(&settings).unwrap().unwrap();
+        let calls = || std::mem::take(&mut exchange.lock().unwrap().calls);
+        // A swap of ours that brought in `zano`, owed a sale, at a reference of 3.2 USDT per ZANO.
+        let fill = |engine: &Engine, id: u64, zano: &str| {
+            let order = db::LoggedOrder {
+                side: dex::Side::Sell,
+                level: 1,
+                price: d("0.32"),
+            };
+            let fill = swap::Fill {
+                fusd: d("100"),
+                zano: d(zano),
+            };
+            db::fill_started(&engine.db, id, 1, &order, &fill, d("0.3185"), d("3.2"), true, unix_now())
+                .unwrap();
+            db::fill_answered(&engine.db, id, Ok(&format!("tx{id}"))).unwrap();
+        };
+        let pass = |engine: &Engine, secs: i64| {
+            let older = format!(
+                "UPDATE fills SET started_at = started_at - {secs};
+                 UPDATE hedges SET placed_at = placed_at - {secs}, closed_at = closed_at - {secs};"
+            );
+            engine.db.execute_batch(&older).unwrap();
+        };
+
+        // 40 ZANO in. The resting order goes unfilled, and the 40 go out priced to trade at once.
+        fill(&engine, 1, "40");
+        engine.hedge_round(&settings).unwrap();
+        pass(&engine, 25);
+        engine.hedge_round(&settings).unwrap();
+        engine.hedge_round(&settings).unwrap();
+        engine.hedge_round(&settings).unwrap();
+        assert_eq!(calls(), ["create sell 40 at 3.196", "cancel ex1", "create sell 40 at 3.1801"]);
+
+        // While it works, a swap brings in 20 ZANO more. The order trades 30 of its 40, and its time runs out.
+        fill(&engine, 2, "20");
+        let mut book = exchange.lock().unwrap();
+        book.orders[1]["executedQuantity"] = json!("30");
+        book.orders[1]["status"] = json!("Partly Filled");
+        book.trades.push(json!({"orderid": "ex2", "quantity": "30", "price": "3.185", "fee": "0.1911"}));
+        drop(book);
+        engine.hedge_round(&settings).unwrap();
+        pass(&engine, 5);
+        engine.hedge_round(&settings).unwrap();
+        assert_eq!(calls(), ["cancel ex2"]);
+
+        // Closed with 30 traded. The 10 it missed are given up; the later 20 were never part of it and are
+        // still owed, so they get an order of their own.
+        engine.hedge_round(&settings).unwrap();
+        let cancelled = db::hedge_cancellations(&engine.db).unwrap();
+        assert_eq!((cancelled.len(), cancelled[0].zano, engine.owed), (1, d("10"), d("20")));
+        assert_eq!(engine.unhedged, d("30"));
+        engine.hedge_round(&settings).unwrap();
+        assert_eq!(calls(), ["create sell 20 at 3.196"]);
+    }
+
+    #[test]
+    fn fair_value_follows_fusd_off_its_peg() {
+        // fUSD at 1.001 USDT and ZANO at 5.5: a fUSD is worth 0.182 ZANO.
+        assert_eq!(fair_value(d("1.001"), d("5.5")), Some(d("0.182")));
+        // fUSD at 0.99 is counted at 0.99, not at 1 USD.
+        assert_eq!(fair_value(d("0.99"), d("5.5")), Some(d("0.18")));
+        assert_eq!(fair_value(d("1"), d("0")), None);
+        assert_eq!(fair_value(d("0"), d("5.5")), None);
+        // The engine quotes around it: its NonKYC prices are 1.001 USDT a fUSD and 5.5 a ZANO.
+        let engine = engine(Path::new("unused"));
+        assert_eq!(engine.fair(ReferenceSource::ExchangeMid, Some(d("0.2"))), Some(d("0.182")));
+        assert_eq!(engine.fair(ReferenceSource::DexMid, Some(d("0.2"))), Some(d("0.2")));
+        assert_eq!(engine.fair(ReferenceSource::Manual, Some(d("0.2"))), None);
     }
 }

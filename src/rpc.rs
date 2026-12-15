@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
@@ -20,6 +20,25 @@ pub static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
         .build()
         .into()
 });
+
+/// The wallet or node answered and turned the call down, so nothing it was asked to do was done. Every other way
+/// a call can fail (no answer in time, a broken connection, a reply that cannot be read) leaves that open: the
+/// wallet may have sent a transaction whose ID never reached us.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Whether `error` is a call that was turned down, not one whose outcome is unknown.
+pub fn refused(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Refused>().is_some()
+}
 
 /// JSON-RPC 2.0 call to a Zano daemon or, with `jwt_secret`, to a simplewallet started with that --jwt-secret.
 pub fn call(url: &str, method: &str, params: Value, jwt_secret: Option<&str>) -> Result<Value> {
@@ -56,7 +75,7 @@ pub fn call_within(
         .and_then(|mut response| response.body_mut().read_json())
         .with_context(|| format!("{method} on {url}"))?;
     if !reply["error"].is_null() {
-        bail!("{method} on {url}: {}", reply["error"]);
+        return Err(Refused(format!("{method} on {url}: {}", reply["error"])).into());
     }
     Ok(reply["result"].take())
 }

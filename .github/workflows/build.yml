@@ -1,6 +1,6 @@
 # Builds and tests the app on Linux, Windows and macOS, and keeps a complete release archive for each as a
 # download on the run's page: the app, Zano's simplewallet (see package.sh) and the README.
-# shortcut: archives hang off the workflow run, as zips of the archive. Attach them to a GitHub release when
+# shortcut: the archives hang off the workflow run and expire with it. Attach them to a GitHub release when
 # releases start being tagged.
 name: build
 on:
@@ -15,7 +15,7 @@ jobs:
         os: [ubuntu-22.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup update stable && rustup default stable
       # What the window needs to build on Linux.
       - if: runner.os == 'Linux'
@@ -23,9 +23,9 @@ jobs:
       - run: cargo test --workspace
       - run: ./package.sh
         shell: bash
-      - uses: actions/upload-artifact@v4
+      # Uploaded as it is, so the download is the archive itself and carries its file name.
+      - uses: actions/upload-artifact@v7
         with:
-          name: mmnode-${{ runner.os }}
           path: dist/mmnode-*
-          compression-level: 0 # packed already
+          archive: false
           if-no-files-found: error

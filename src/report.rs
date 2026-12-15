@@ -27,6 +27,46 @@ pub fn days(
     executions: &[hedge::Execution],
     utc_offset: i64,
 ) -> Vec<ReportDay> {
+    let float = |number: Decimal| number.to_f64().unwrap_or(0.0); // for display only
+    let report = tally(fills, executions, utc_offset)
+        .into_iter()
+        .rev()
+        .map(|(start, day)| ReportDay {
+            day: start,
+            fills: day.fills,
+            volume_fusd: float(day.volume),
+            fusd: float(day.fusd),
+            zano: float(day.zano),
+            usdt: float(day.usdt),
+            spread_usd: float(day.spread),
+            fees_usd: float(day.fees),
+        });
+    report.collect()
+}
+
+/// What the UTC day around `now` has done to the holdings, in USD at today's prices: `zano_usd` per ZANO and
+/// `fusd_usd` per fUSD, USDT counted at par. Below zero is a loss. The figure the daily loss limit is held to.
+pub fn today_usd(
+    fills: &[db::Fill],
+    executions: &[hedge::Execution],
+    now: i64,
+    zano_usd: Decimal,
+    fusd_usd: Decimal,
+) -> Decimal {
+    let today = now.div_euclid(86_400) * 86_400;
+    tally(fills, executions, 0)
+        .get(&today)
+        .map_or(Decimal::ZERO, |day| {
+            day.fusd * fusd_usd + day.zano * zano_usd + day.usdt
+        })
+}
+
+/// The day-by-day sums behind the report, by the start of each day.
+fn tally(
+    fills: &[db::Fill],
+    executions: &[hedge::Execution],
+    utc_offset: i64,
+) -> BTreeMap<i64, Day> {
     let start = |time: i64| (time + utc_offset).div_euclid(86_400) * 86_400 - utc_offset;
     let mut days: BTreeMap<i64, Day> = BTreeMap::new();
     for fill in fills {
@@ -55,18 +95,7 @@ pub fn days(
         } - execution.fee;
         day.fees += execution.fee;
     }
-    let float = |number: Decimal| number.to_f64().unwrap_or(0.0); // for display only
-    let report = days.into_iter().rev().map(|(start, day)| ReportDay {
-        day: start,
-        fills: day.fills,
-        volume_fusd: float(day.volume),
-        fusd: float(day.fusd),
-        zano: float(day.zano),
-        usdt: float(day.usdt),
-        spread_usd: float(day.spread),
-        fees_usd: float(day.fees),
-    });
-    report.collect()
+    days
 }
 
 #[cfg(test)]
@@ -155,5 +184,22 @@ mod tests {
             (5.0, 1.5, -9.47, 0.02)
         );
         assert!((day.spread_usd - 0.26775).abs() < 1e-12);
+
+        // What the daily loss limit sees for 1 Dec, UTC: 10 fUSD, −0.1 ZANO (3.2 − 6.3 + 3) and −9.47 USDT.
+        let on_1_dec = midnight_utc + 60_000;
+        assert_eq!(
+            today_usd(&fills, &executions, on_1_dec, d("3.15"), d("1")),
+            d("0.215")
+        );
+        // The same trades are a loss once fUSD is worth less than the USDT paid for it.
+        assert_eq!(
+            today_usd(&fills, &executions, on_1_dec, d("3.15"), d("0.9")),
+            d("-0.785")
+        );
+        // A day without trades has done nothing.
+        assert_eq!(
+            today_usd(&fills, &executions, midnight_utc + 2 * 86_400, d("3.15"), d("1")),
+            Decimal::ZERO
+        );
     }
 }

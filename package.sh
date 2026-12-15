@@ -9,11 +9,13 @@ cd "$(dirname "$0")"
 
 # Bump the version together with the three checksums, from https://github.com/hyle-team/zano/releases
 zano='v2.2.3.609[2ae520c]'
-build='' exe=''
+build='' exe='' tar=tar
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64) build=linux-x64 pack=tar.bz2 sum=6842b1deccfec1a7e8b4c33b50247686454345134c4a1df52b1b1ab212598021 ;;
     Darwin-arm64) build=macos-arm64 pack=tar.bz2 sum=261b870288d56ab003eff87b3624fbcc9b0a326e39e97d6cce733177e11e2611 ;;
     MINGW*-x86_64 | MSYS*-x86_64)
+        # Windows' own tar reads and writes zip. Git Bash's does not, and Git Bash does not always have unzip.
+        tar="${SYSTEMROOT:-${WINDIR:-C:/Windows}}/System32/tar.exe"
         build=win-x64 pack=zip sum=449caa4c21e4c24d3749374ee56ea06ea2e646861af38268738c3019bcea692c exe=.exe ;;
 esac
 
@@ -32,12 +34,8 @@ if [ -z "$simplewallet" ]; then
     [ "$(sha256 "$archive")" = "$sum" ] || { echo "$archive does not have the pinned checksum" >&2; exit 1; }
     rm -rf "target/zano/$build"
     mkdir "target/zano/$build"
-    # Both leave the file directly in the folder, whatever the archive calls its own top folder.
-    if [ "$pack" = zip ]; then
-        unzip -q -j "$archive" '*/simplewallet.exe' -d "target/zano/$build"
-    else
-        tar -xjf "$archive" -C "target/zano/$build" --strip-components=1
-    fi
+    # Leaves the file directly in the folder, whatever the archive calls its own top folder.
+    "$tar" -xf "$archive" -C "target/zano/$build" --strip-components=1
     simplewallet=target/zano/$build/simplewallet$exe
 fi
 [ -f "$simplewallet" ] || { echo "no simplewallet at $simplewallet" >&2; exit 1; }
@@ -51,7 +49,9 @@ cp "target/release/mmnode$exe" README.md "dist/$name/"
 cp "$simplewallet" "dist/$name/simplewallet$exe"
 if [ -n "$exe" ]; then
     packed=dist/$name.zip
-    powershell -NoProfile -Command "Compress-Archive -Force -Path dist/$name -DestinationPath $packed"
+    # Not PowerShell's Compress-Archive: it puts backslashes in the paths, which only Windows unpacks properly.
+    rm -f "$packed"
+    "$tar" -a -c -f "$packed" -C dist "$name"
 else
     packed=dist/$name.tar.gz
     tar -C dist -czf "$packed" "$name"

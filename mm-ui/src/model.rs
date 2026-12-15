@@ -362,6 +362,29 @@ pub struct RiskSettings {
     pub min_usdt_warning: f64,
     pub cancel_on_quit: bool,
     pub notify_hedge_failure: bool,
+    /// Pause once this many swaps came in within an hour. 0 for no limit. Settings saved before this limit
+    /// existed get the default.
+    #[serde(default = "default_max_fills_per_hour")]
+    pub max_fills_per_hour: f64,
+    /// Pause once this many hedges were given up within an hour. 0 for no limit.
+    #[serde(default = "default_max_hedge_failures_per_hour")]
+    pub max_hedge_failures_per_hour: f64,
+    /// Pause for the rest of the UTC day once its trading is down this much, USD at today's prices. 0 for no
+    /// limit.
+    #[serde(default = "default_max_daily_loss_usd")]
+    pub max_daily_loss_usd: f64,
+}
+
+pub fn default_max_fills_per_hour() -> f64 {
+    30.0
+}
+
+pub fn default_max_hedge_failures_per_hour() -> f64 {
+    3.0
+}
+
+pub fn default_max_daily_loss_usd() -> f64 {
+    100.0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

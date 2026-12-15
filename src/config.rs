@@ -67,6 +67,11 @@ peg_deviation_pct = 2.0
 min_usdt_warning = 500.0
 cancel_on_quit = true
 notify_hedge_failure = true
+# Pause once this many swaps came in within an hour, or this many hedges were given up within an hour; and for
+# the rest of the UTC day once its trading is down this many USD at today's prices. 0 for no limit.
+max_fills_per_hour = 30.0
+max_hedge_failures_per_hour = 3.0
+max_daily_loss_usd = 100.0
 "#;
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -150,6 +155,9 @@ pub fn sanitize(settings: &mut Settings) {
         &mut risk.stale_reference_secs,
         &mut risk.peg_deviation_pct,
         &mut risk.min_usdt_warning,
+        &mut risk.max_fills_per_hour,
+        &mut risk.max_hedge_failures_per_hour,
+        &mut risk.max_daily_loss_usd,
     ];
     for level in levels.iter_mut() {
         level.offset_pct = level.offset_pct.min(50.0); // further out than that is a typo, not a quote
@@ -161,7 +169,7 @@ pub fn sanitize(settings: &mut Settings) {
         }
     }
     if settings.fusd_value_usd == 0.0 {
-        settings.fusd_value_usd = 1.0; // fair value is this divided by the reference price
+        settings.fusd_value_usd = 1.0; // what fUSD is counted at where its market price is not known
     }
 }
 
@@ -212,6 +220,17 @@ pub(crate) mod tests {
         let section = "[settings.taking]\nenabled = false\nmin_edge_pct = 1.0\nmax_fusd = 25.0\n";
         let older = DEFAULT.replace(section, "");
         assert!(older.len() < DEFAULT.len() && !parse(&older).unwrap().settings.taking.enabled);
+        // One written before the activity limits existed gets them at their defaults, not switched off.
+        let limits = DEFAULT.find("# Pause once this many swaps").unwrap();
+        let risk = parse(&DEFAULT[..limits]).unwrap().settings.risk;
+        assert_eq!(
+            (
+                risk.max_fills_per_hour,
+                risk.max_hedge_failures_per_hour,
+                risk.max_daily_loss_usd
+            ),
+            (30.0, 3.0, 100.0)
+        );
         assert!(config.nonkyc_api_key.is_empty() && config.nonkyc_api_secret.is_empty());
         config.nonkyc_api_key = "key".to_owned();
         config.nonkyc_api_secret = "secret".to_owned();

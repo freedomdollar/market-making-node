@@ -694,6 +694,34 @@ fn risk_card(ui: &mut Ui, x: Rangef, top: f32, s: &mut Settings) -> f32 {
         &mut risk.min_usdt_warning,
         0,
     );
+    f.gap(ROW_GAP);
+    let (a, b) = two_up(f.row(FIELD_ROW_H));
+    number(
+        ui,
+        a,
+        "Pause after swaps in an hour",
+        "max-fills",
+        &mut risk.max_fills_per_hour,
+        0,
+    );
+    number(
+        ui,
+        b,
+        "Pause after failed hedges in an hour",
+        "max-hedge-fails",
+        &mut risk.max_hedge_failures_per_hour,
+        0,
+    );
+    f.gap(ROW_GAP);
+    let (a, _) = two_up(f.row(FIELD_ROW_H));
+    number(
+        ui,
+        a,
+        "Pause for the day after a loss of, USD",
+        "max-daily-loss",
+        &mut risk.max_daily_loss_usd,
+        0,
+    );
     f.gap(CARD_PAD - 4.0);
 
     toggle_row(
@@ -738,18 +766,25 @@ fn quoting_card(ui: &mut Ui, x: Rangef, top: f32, data: &AppData, s: &mut Settin
     );
     f.gap(8.0);
 
-    let reference = data.market.reference_price;
-    let fair = if reference > 0.0 {
-        s.fusd_value_usd / reference
-    } else {
-        data.market.fair_price
+    // fUSD is priced at what it trades for on NonKYC; the value above counts it only where that is not known.
+    let (reference, fair) = (data.market.reference_price, data.market.fair_price);
+    let rule = match s.reference {
+        ReferenceSource::ExchangeMid => {
+            "Fair fUSD/ZANO is fUSD's price on NonKYC divided by the reference price"
+        }
+        ReferenceSource::DexMid => "Fair fUSD/ZANO is Zano Trade's own mid price",
+        ReferenceSource::Manual => "A manual price cannot be set yet, so nothing is quoted",
     };
-    let note = format!(
-        "Fair fUSD/ZANO is the fUSD value divided by the reference price. Now: {:.4} / {:.4} = {}",
-        s.fusd_value_usd,
-        reference,
-        fmt::price(fair)
-    );
+    let note = if s.reference == ReferenceSource::ExchangeMid && reference > 0.0 && fair > 0.0 {
+        format!(
+            "{rule}. Now: {:.4} / {:.4} = {}",
+            fair * reference,
+            reference,
+            fmt::price(fair)
+        )
+    } else {
+        format!("{rule}.")
+    };
     let h = wrapped(
         &p,
         pos2(f.left, f.y),

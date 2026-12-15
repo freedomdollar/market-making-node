@@ -17,17 +17,19 @@ use anyhow::{Context, Result, bail};
 use engine::Command;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: mmnode [--headless] [--quote] [--data-dir <path>]\n  --quote  start with quoting switched on; this places real orders\n  The wallet password is read from the environment variable MM_WALLET_PASSWORD. The window asks for it if unset.";
+const USAGE: &str = "usage: mmnode [--headless] [--quote] [--accept-exposure] [--data-dir <path>]\n  --quote  start with quoting switched on; this places real orders\n  --accept-exposure  count unhedged exposure afresh from now, as switching quoting on in the window does when it\n                     is past its limit. A restart alone does not: that may happen with nobody watching\n  The wallet password is read from the environment variable MM_WALLET_PASSWORD. The window asks for it if unset.";
 
 fn main() -> Result<()> {
     let mut headless = false;
     let mut quote = false;
+    let mut accept_exposure = false;
     let mut data_dir = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--headless" => headless = true,
             "--quote" => quote = true,
+            "--accept-exposure" => accept_exposure = true,
             "--data-dir" => data_dir = Some(PathBuf::from(args.next().context(USAGE)?)),
             _ => bail!("unknown argument {arg}\n{USAGE}"),
         }
@@ -54,6 +56,13 @@ fn main() -> Result<()> {
     let config_file = data_dir.join("config.toml");
     let config = config::load(&config_file)?;
     let db = db::open(&data_dir.join(db::FILE))?;
+    if accept_exposure {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs() as i64;
+        db::set_exposure_since(&db, now)?;
+        log::warn!("unhedged exposure accepted from the command line, counting afresh from now");
+    }
     let password = std::env::var("MM_WALLET_PASSWORD").ok();
     let wallet_file = data_dir.join("main.wallet");
 
